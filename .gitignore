@@ -1,0 +1,6 @@
+build/
+pkgbuild/pkg/
+pkgbuild/src/
+*.tar.gz
+*.tar.zst
+*.part

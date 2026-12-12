@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=bookcap
+Comment=Turn the pages of a web book reader into one searchable PDF
+Exec=bookcap
+Icon=bookcap
+Terminal=false
+Categories=Utility;Office;
+Keywords=kindle;ocr;pdf;scan;book;searchable;
+StartupWMClass=bookcap

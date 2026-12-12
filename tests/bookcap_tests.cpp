@@ -1,0 +1,154 @@
+#include <QtTest>
+
+#include "../src/util.h"
+
+class BookcapTests : public QObject {
+    Q_OBJECT
+
+private slots:
+    void parsesSlurpOutput();
+    void parsesCompactSlurpOutput();
+    void rejectsUnusableSelections();
+    void picksTheWindowThatCoversTheArea();
+    void ignoresOurOwnWindowAndHiddenOnes();
+    void reportsNoWindowWhenNothingOverlaps();
+    void parsesRmse();
+    void recognisesTheEndCard();
+    void keepsRealProseContainingEndWords();
+    void spotsADarkReaderPage();
+    void leavesColourPagesAlone();
+    void neverOverwritesAnExistingFile();
+};
+
+void BookcapTests::parsesSlurpOutput() {
+    const auto area = bookcap::parseArea("100 200 300 400\n");
+    QVERIFY(area.valid());
+    QCOMPARE(area.x, 100);
+    QCOMPARE(area.y, 200);
+    QCOMPARE(area.w, 300);
+    QCOMPARE(area.h, 400);
+    QCOMPARE(area.grimGeometry(), QString("100,200 300x400"));
+}
+
+void BookcapTests::parsesCompactSlurpOutput() {
+    const auto area = bookcap::parseArea("100,200 300x400");
+    QVERIFY(area.valid());
+    QCOMPARE(area.rect(), QRect(100, 200, 300, 400));
+
+    // Monitors to the left of the primary have a negative origin.
+    const auto negative = bookcap::parseArea("-1200 40 800 600");
+    QVERIFY(negative.valid());
+    QCOMPARE(negative.x, -1200);
+}
+
+void BookcapTests::rejectsUnusableSelections() {
+    QVERIFY(!bookcap::parseArea("").valid());
+    QVERIFY(!bookcap::parseArea("   ").valid());
+    QVERIFY(!bookcap::parseArea("0 0 0 0").valid());
+    QVERIFY(!bookcap::parseArea("nonsense").valid());
+    QVERIFY(!bookcap::parseArea("10 10 300").valid());
+}
+
+void BookcapTests::picksTheWindowThatCoversTheArea() {
+    const QByteArray clients = R"([
+        {"address":"0x1","mapped":true,"hidden":false,"class":"firefox",
+         "title":"Kindle Cloud Reader","at":[0,0],"size":[1920,1080]},
+        {"address":"0x2","mapped":true,"hidden":false,"class":"foot",
+         "title":"terminal","at":[0,900],"size":[800,400]}
+    ])";
+
+    const auto target = bookcap::findTargetWindow(clients, bookcap::parseArea("400 200 700 900"), "bookcap");
+    QVERIFY(target.found);
+    QCOMPARE(target.address, QString("0x1"));
+    QCOMPARE(target.appClass, QString("firefox"));
+}
+
+void BookcapTests::ignoresOurOwnWindowAndHiddenOnes() {
+    const QByteArray clients = R"([
+        {"address":"0x1","mapped":true,"hidden":false,"class":"bookcap",
+         "title":"bookcap","at":[0,0],"size":[1920,1080]},
+        {"address":"0x2","mapped":true,"hidden":true,"class":"firefox",
+         "title":"Kindle","at":[0,0],"size":[1920,1080]},
+        {"address":"0x3","mapped":true,"hidden":false,"class":"brave-browser",
+         "title":"Kindle Cloud Reader","at":[200,100],"size":[900,900]}
+    ])";
+
+    const auto target = bookcap::findTargetWindow(clients, bookcap::parseArea("400 200 700 700"), "bookcap");
+    QVERIFY(target.found);
+    QCOMPARE(target.address, QString("0x3"));
+}
+
+void BookcapTests::reportsNoWindowWhenNothingOverlaps() {
+    const QByteArray clients = R"([
+        {"address":"0x1","mapped":true,"hidden":false,"class":"firefox",
+         "title":"Kindle","at":[0,0],"size":[500,500]}
+    ])";
+    const auto target = bookcap::findTargetWindow(clients, bookcap::parseArea("900 900 100 100"), "bookcap");
+    QVERIFY(!target.found);
+}
+
+void BookcapTests::parsesRmse() {
+    QCOMPARE(bookcap::parseRmse("0 (0)"), 0.0);
+    QCOMPARE(bookcap::parseRmse("123.5 (0.0188)"), 0.0188);
+    QCOMPARE(bookcap::parseRmse("0.25"), 0.25);
+    // Unreadable output must look like a difference, never like a match.
+    QCOMPARE(bookcap::parseRmse("compare: unable to open image"), 1.0);
+}
+
+void BookcapTests::recognisesTheEndCard() {
+    QVERIFY(bookcap::looksLikeEndOfBook("You've reached the end of this book.\nBack to top"));
+    QVERIFY(bookcap::looksLikeEndOfBook("You\u2019ve reached the end of your sample"));
+    QVERIFY(bookcap::looksLikeEndOfBook("Before you go"));
+}
+
+void BookcapTests::keepsRealProseContainingEndWords() {
+    QString prose;
+    for (int i = 0; i < 120; ++i)
+        prose += "The guide says you have reached the end of this chapter, then continues. ";
+    QVERIFY(!bookcap::looksLikeEndOfBook(prose));
+    QVERIFY(!bookcap::looksLikeEndOfBook("The quick brown fox jumps over the lazy dog."));
+}
+
+void BookcapTests::spotsADarkReaderPage() {
+    // Kindle's dark theme: a near-black page with a few light glyph marks.
+    QImage page(120, 160, QImage::Format_RGB32);
+    page.fill(Qt::black);
+    for (int row = 8; row < 150; row += 10)
+        for (int x = 8; x < 100; x += 6)
+            page.setPixel(x, row, QColor(235, 235, 235).rgb());
+    QVERIFY(bookcap::looksLikeDarkPage(page));
+
+    // The same page after inversion must not be inverted twice.
+    QImage inverted = page.copy();
+    inverted.invertPixels();
+    QVERIFY(!bookcap::looksLikeDarkPage(inverted));
+}
+
+void BookcapTests::leavesColourPagesAlone() {
+    QImage cover(120, 160, QImage::Format_RGB32);
+    for (int y = 0; y < cover.height(); ++y) {
+        for (int x = 0; x < cover.width(); ++x)
+            cover.setPixel(x, y, QColor(220, 120, 40).rgb());
+    }
+    QVERIFY(!bookcap::looksLikeDarkPage(cover));
+}
+
+void BookcapTests::neverOverwritesAnExistingFile() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString first = directory.filePath("book.pdf");
+    QFile file(first);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.close();
+
+    const QString second = bookcap::uniqueFilePath(first);
+    QCOMPARE(second, directory.filePath("book-2.pdf"));
+
+    QFile secondFile(second);
+    QVERIFY(secondFile.open(QIODevice::WriteOnly));
+    secondFile.close();
+    QCOMPARE(bookcap::uniqueFilePath(first), directory.filePath("book-3.pdf"));
+}
+
+QTEST_GUILESS_MAIN(BookcapTests)
+#include "bookcap_tests.moc"

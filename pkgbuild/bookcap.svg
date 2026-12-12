@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="12" fill="#1b1b1b"/>
+  <!-- open book -->
+  <path d="M12 17c5-2 10-2 15 1v29c-5-3-10-3-15-1z" fill="#f6dcac"/>
+  <path d="M52 17c-5-2-10-2-15 1v29c5-3 10-3 15-1z" fill="#f6dcac"/>
+  <path d="M27 18v29" stroke="#1b1b1b" stroke-width="1.5"/>
+  <!-- scan corners -->
+  <g fill="none" stroke="#faa968" stroke-width="2.5" stroke-linecap="round">
+    <path d="M8 25v-9h9"/>
+    <path d="M56 25v-9h-9"/>
+    <path d="M8 39v9h9"/>
+    <path d="M56 39v9h-9"/>
+    <path d="M20 32h24"/>
+  </g>
+</svg>

@@ -1,0 +1,28 @@
+pkgname=bookcap
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Turn the pages of a web book reader into one searchable PDF'
+arch=('any')
+license=('MIT')
+depends=(
+    'qt6-base'
+    'qt6-declarative'
+    'tesseract'
+    'poppler'
+    'imagemagick'
+    'grim'
+    'slurp'
+    'wtype'
+    'libnotify'
+)
+optdepends=('firefox: read Kindle Cloud Reader' 'chromium: read Kindle Cloud Reader')
+source=()
+
+package() {
+    install -Dm755 "$startdir/../build/$pkgname" "$pkgdir/usr/bin/$pkgname"
+    install -Dm644 "$startdir/bookcap.desktop" \
+        "$pkgdir/usr/share/applications/bookcap.desktop"
+    install -Dm644 "$startdir/bookcap.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/bookcap.svg"
+    install -Dm644 "$startdir/../LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
