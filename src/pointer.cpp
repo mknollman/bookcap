@@ -1,6 +1,7 @@
 #include "pointer.h"
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QThread>
@@ -111,7 +112,11 @@ private:
 };
 
 bool moveTo(VirtualPointer &pointer, const QPoint &target, QString *error) {
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    // The compositor applies pointer motion a frame or two later, so after
+    // each relative move wait until the position actually changes (or stops
+    // changing) before measuring what is left. Recomputing the delta every
+    // round makes the move converge even when updates are slow.
+    for (int attempt = 0; attempt < 6; ++attempt) {
         QPoint current;
         if (!bookcap::cursorPosition(&current)) {
             if (error)
@@ -119,9 +124,20 @@ bool moveTo(VirtualPointer &pointer, const QPoint &target, QString *error) {
             return false;
         }
         const QPoint delta = target - current;
-        if (delta.isNull())
+        if (delta.manhattanLength() <= 1)
             return true;
         pointer.moveBy(delta.x(), delta.y());
+        const QPoint before = current;
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 250) {
+            QThread::msleep(20);
+            QPoint now;
+            if (!bookcap::cursorPosition(&now))
+                break;
+            if (now != before)
+                break;
+        }
     }
     QPoint current;
     if (bookcap::cursorPosition(&current) && (current - target).manhattanLength() <= 2)
