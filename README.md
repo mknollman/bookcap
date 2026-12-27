@@ -1,99 +1,147 @@
 # bookcap
 
-Turn the pages of a web book reader into one searchable PDF.
+Turn books on screen, and audiobooks, into searchable PDFs.
 
-bookcap drives Kindle Cloud Reader in a browser: it captures the page, runs
-Tesseract over it, presses <kbd>→</kbd> to turn the page, and repeats until the
-book ends. The result is a single PDF where every page is the original image
-with an invisible text layer, so it can be searched, copied and selected.
+bookcap is a Qt 6 / QML desktop app for Hyprland on Wayland. In **Book on
+screen** mode it captures any single-page book or reader shown on screen —
+Kindle Cloud Reader, Google Play Books, a PDF or a scanned-book viewer — turns
+the pages for you, OCRs each page with Tesseract and merges everything into one
+searchable PDF. In **Audiobook** mode it records the audio playing on your
+computer, transcribes it locally with `voxtype` and typesets the transcript into
+an A4 PDF with a real text layer. No network is used.
 
 ![bookcap](docs/screenshot.png)
 
 ## How it works
 
-1. Open the book in Kindle Cloud Reader in page view.
-2. Press <kbd>A</kbd> and drag a box around the book page. bookcap remembers the
-   area and shows a preview of what it will capture.
-3. Choose where the PDF goes and press <kbd>Space</kbd>.
+On launch bookcap asks **"What are you capturing?"** with two choices:
 
-bookcap then hides itself, focuses the reader window, and works through the
-book. Each page is captured from the reader window's own buffer, so the app
-window, notifications and other windows never end up in the PDF. Kindle's dark
-theme is inverted automatically to give a paper-like page; covers and
-illustrations keep their colours. A page that turns out identical to the
-previous one, or OCR text that looks like Kindle's "You've reached the end of
-this book" card, ends the scan.
+- **Book on screen** (<kbd>1</kbd>)
+  1. Show the book in single-page view in any reader.
+  2. Press <kbd>A</kbd> and drag a box around the page text. The screen freezes
+     and dims while you select; <kbd>Esc</kbd> or right-click cancels.
+  3. Choose how to turn pages: **Next button on screen** (<kbd>N</kbd>, then
+     click the reader's Next arrow once — bookcap saves that point and
+     left-clicks it after every page) or **Keyboard key** (Right arrow by
+     default, or Page Down, Page Up, Space, Down arrow, J, P).
+  4. Pick the output PDF path and OCR language (default `eng`), then press
+     <kbd>Space</kbd>.
 
-Progress and timing are shown in the window; the window comes back when the scan
-finishes, with **Open PDF** and **Show captures** buttons.
+  bookcap hides itself, captures each page from the reader window's own buffer
+  (with a screen-region fallback), waits for the page to settle, inverts
+  dark-theme pages so the PDF looks like paper while leaving colour pages alone,
+  runs Tesseract for a per-page PDF and text file, turns the page and repeats.
+  It stops when a page does not change after a turn (the last page), when OCR
+  recognises a Kindle-style end card ("you've reached the end", "before you
+  go", "back to top", …), when stopped with <kbd>S</kbd> / <kbd>Space</kbd> or
+  `bookcap stop`, or after 1500 pages. The pages are merged with `pdfunite`.
 
-## Keys
+- **Audiobook** (<kbd>2</kbd>)
+  1. Start playing the audiobook on this computer and pick the monitor audio
+     source if you do not want the default one.
+  2. Press <kbd>Space</kbd> to start recording the computer's audio output (not
+     the microphone), then <kbd>Space</kbd> again or <kbd>S</kbd> to stop.
+  3. The recording is split into 2-minute WAV chunks and each chunk is
+     transcribed locally with `voxtype transcribe`. Pressing Stop during
+     transcription finishes the current chunk and saves what was transcribed.
+     The transcript is written to an A4 PDF (default
+     `~/Documents/Audiobook transcript.pdf`).
 
-| Key          | Action                                   |
-| ------------ | ---------------------------------------- |
-| <kbd>Space</kbd> | Start scanning / stop the running scan |
-| <kbd>S</kbd>     | Stop the running scan                  |
-| <kbd>A</kbd>     | Select the page area again             |
-| <kbd>?</kbd>     | Show the help overlay                  |
-| <kbd>Q</kbd>     | Quit                                   |
+## Shortcuts
+
+Single-key shortcuts are disabled while a text field has focus. The in-app
+help overlay (<kbd>?</kbd>) lists the same keys.
+
+| Key              | Action                                                    |
+| ---------------- | --------------------------------------------------------- |
+| <kbd>1</kbd> / <kbd>2</kbd> | Choose Book on screen or Audiobook on the start screen |
+| <kbd>A</kbd>         | Select the page area (Book on screen)                 |
+| <kbd>N</kbd>         | Pick the on-screen Next button (Book on screen)       |
+| <kbd>Space</kbd>     | Start scanning · start/stop audiobook recording       |
+| <kbd>S</kbd>         | Stop the running scan or recording                    |
+| <kbd>Esc</kbd>       | Back to the source choice                             |
+| <kbd>?</kbd>         | Show the help overlay                                 |
+| <kbd>Q</kbd>         | Quit                                                  |
 
 ## Requirements
 
-- Hyprland (Wayland). Window focus, floating and capture use `hyprctl` and
-  `grim`; legacy and Hyprland 0.56+ Lua dispatchers are both supported.
-- `grim`, `slurp`, `wtype`, `tesseract` (with your language data), `pdfunite`
-  from `poppler`, and `imagemagick`.
-- Qt 6 (base + declarative) to build.
+bookcap runs on **Hyprland on Wayland** (built and tested on Hyprland 0.57 /
+Omarchy). It uses `hyprctl`, `grim`, layer-shell and Hyprland's wlr
+virtual-pointer protocol.
 
-`bookcap check` lists anything that is missing.
+**Book on screen tools**
+
+- `grim`, `wtype`, `tesseract` with language data (e.g. `tesseract-data-eng`),
+  `pdfunite` from `poppler`, `imagemagick` (`magick`), `hyprctl` (Hyprland).
+- `libnotify` for `notify-send` progress notifications.
+
+**Audiobook tools**
+
+- `parec` from `libpulse` (PulseAudio/PipeWire client tools), `ffmpeg`.
+- `voxtype` (the `voxtype-bin` package) with at least one Whisper model in
+  `~/.local/share/voxtype/models/*.bin` (for example `ggml-base.en.bin`).
+
+**Build dependencies**
+
+- Qt 6 base + declarative/quick, `layer-shell-qt` and `wayland`
+  (`-lwayland-client -lLayerShellQtInterface`), built with `qmake6` + `make`.
+
+The page-area selector is built in (a layer-shell overlay on every monitor).
+`bookcap check` lists anything missing;
+`bookcap check --json` reports `ok`, `hyprland`, `missing` and `audioMissing`.
 
 ## Build and install
 
 ```sh
-bin/build      # qmake6 + make into build/
-bin/test       # Qt tests (no display needed)
-bin/install    # makepkg -fsi, installs the app with its launcher entry
+bin/build      # qmake6 + make into build/ (binary and resources in one executable)
+bin/test       # QtTest offscreen tests
+bin/install    # makepkg -fsi in pkgbuild/ (needs sudo)
 ```
 
-Installing adds `/usr/share/applications/bookcap.desktop`, so bookcap shows up
-in the app launcher next to the other Omarchy apps. Running `bin/build` and
+`bin/install` installs `/usr/bin/bookcap`, the launcher entry
+`/usr/share/applications/bookcap.desktop` and the icon, so bookcap shows up in
+the app launcher next to the other Omarchy apps. Running `bin/build` and
 `./build/bookcap` is enough to try it without installing.
 
 ## Command line
 
 ```sh
-bookcap check [--json]                  # tool availability, for scripts
-bookcap stop                            # stop a scan from a terminal
-bookcap assemble <session> <out.pdf>    # rebuild the PDF from a session
+bookcap                                         # open the GUI
+bookcap check [--json]                          # verify tools (ok, hyprland, missing, audioMissing)
+bookcap stop                                    # stop a scan or recording
+bookcap assemble <session-dir> <output.pdf> [--json]  # rebuild a PDF from a session
+bookcap click <x> <y>                           # left-click at a screen position
+bookcap drag <x1> <y1> <x2> <y2>                # drag the pointer between two positions
 bookcap help
 bookcap version
 ```
 
-Sessions are kept in `~/.local/state/bookcap/<timestamp>/` as
-`capture-####.png`, `page-####.pdf`, `page-####.txt` and a combined
-`book.txt`. That makes it possible to fix an OCR mistake, re-assemble, or
-re-run OCR with another language later.
+`click` and `drag` drive Hyprland's wlr virtual pointer, so they need no root.
 
-Settings live in `~/.config/bookcap/config.json` (page area, output path,
-language). A second copy of bookcap will not start while one is already running;
-it just brings the open window forward, since two scans would fight over the
-same keyboard.
+Book-on-screen sessions are kept in `~/.local/state/bookcap/<timestamp>/` as
+`capture-####.png`, `page-####.pdf`, `page-####.txt` and a combined
+`book.txt`. Audiobook sessions live in
+`~/.local/state/bookcap/<timestamp>-audio/` with `transcript.txt`. That makes
+it possible to fix an OCR mistake, re-assemble, or re-run OCR with another
+language later.
+
+Settings live in `~/.config/bookcap/config.json`: `area`, `turnMode`,
+`turnKey`, `clickPoint`, `output`, `language`, `audioOutput` and
+`audioSource`. A second launch does not start another copy; it focuses the open
+window.
 
 ## Limitations
 
-- Capturing a book is a screen capture: the reading area has to stay visible and
-  still while the scan runs. Don't move the reader window, change the page zoom
-  or the theme mid-scan, and leave the page area inside the reader window.
-- The reader must be on the current workspace (or on any workspace Hyprland can
-  focus by itself). bookcap re-focuses the reader before every page turn and
-  stops rather than typing into the wrong window.
-- Only page view works. Continuous scroll, two-page spreads and comic layouts
-  are not handled.
-- The browser's own UI is only excluded if it is outside the selected area;
-  keep the box around the page text.
-- Kindle end cards are detected, but a book that ends without one needs
-  <kbd>S</kbd> to stop.
-- No DRM is bypassed and nothing is decrypted: bookcap only records pages that
-  the reader already displays, so use it for books you are allowed to copy.
-
-Not affiliated with Amazon.
+- The selected page area must lie inside one window.
+- Only single-page view is supported: no two-page spreads, continuous scrolling
+  or comic layouts.
+- The reader window must stay put and visible while scanning. Do not move it,
+  change the zoom or change the layout during a scan.
+- In click-driven scans the pointer is moved after every page (and restored
+  afterward), and the Next button is assumed to stay at the same screen
+  position.
+- OCR end-card detection is heuristic, so some books need <kbd>S</kbd> to stop.
+- Audiobook mode transcribes only after you stop recording, and accuracy is
+  limited by the installed voxtype model and language (`base.en` is English).
+- No DRM is bypassed. Use bookcap only for books you are allowed to copy.
+- Not affiliated with Amazon or Google.

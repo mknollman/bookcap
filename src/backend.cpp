@@ -3,21 +3,31 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPageLayout>
+#include <QPageSize>
+#include <QPdfWriter>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
-#include <QSharedPointer>
 #include <QStandardPaths>
+#include <QTextDocument>
+#include <QTextOption>
 #include <QThread>
 #include <QUrl>
 
 #include <atomic>
+
+#include "pointer.h"
+#include "selector.h"
+#include "theme.h"
 
 namespace {
 
@@ -57,16 +67,55 @@ QString configPath() {
            "/bookcap/config.json";
 }
 
-QString defaultOutput() {
+QString documentsDirectory() {
     const QString documents = QDir::homePath() + "/Documents";
-    const QString directory = QDir(documents).exists() ? documents : QDir::homePath();
-    return directory + "/Kindle book.pdf";
+    return QDir(documents).exists() ? documents : QDir::homePath();
+}
+
+QString defaultOutput() {
+    return documentsDirectory() + "/book.pdf";
+}
+
+QString defaultAudioOutput() {
+    return documentsDirectory() + "/Audiobook transcript.pdf";
 }
 
 bool looksLikeMetric(const QString &output) {
     static const QRegularExpression pattern(
         R"(^\s*[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?(?:\s*\(\s*[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?\s*\))?\s*$)");
     return pattern.match(output.trimmed()).hasMatch();
+}
+
+// Normalized RMSE between two frames. Frames below kSameFrame are the same
+// picture; above kPageChanged the visible page has actually changed.
+constexpr double kSameFrame = 0.002;
+constexpr double kPageChanged = 0.005;
+constexpr int kTurnTimeoutMs = 12000;
+constexpr int kSettleTimeoutMs = 15000;
+
+// Typesets a plain-text transcript as a PDF with a real, searchable text layer.
+bool writeTranscriptPdf(const QString &path, const QString &text, QString *error) {
+    QPdfWriter writer(path);
+    writer.setPageSize(QPageSize(QPageSize::A4));
+    writer.setPageMargins(QMarginsF(18, 18, 18, 18), QPageLayout::Millimeter);
+    writer.setTitle(QStringLiteral("Audiobook transcript"));
+    writer.setCreator(QStringLiteral("bookcap"));
+
+    QTextDocument document;
+    QFont font(QStringLiteral("Sans Serif"));
+    font.setPointSize(11);
+    document.setDefaultFont(font);
+    QTextOption option = document.defaultTextOption();
+    option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    document.setDefaultTextOption(option);
+    document.setPlainText(text);
+    document.print(&writer);
+
+    if (!QFileInfo::exists(path) || QFileInfo(path).size() == 0) {
+        *error = QObject::tr("Could not write the transcript PDF.");
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -105,6 +154,10 @@ public:
             return;
         }
 
+        const bool clicking = m_config.turnMode == QLatin1String("click");
+        QPoint originalCursor;
+        const bool haveOriginalCursor = clicking && bookcap::cursorPosition(&originalCursor);
+
         const QString session =
             m_config.stateDir + "/" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
         QDir().mkpath(session);
@@ -125,27 +178,33 @@ public:
                 stopNote = tr("Reached the limit of %1 pages.").arg(m_config.maxPages);
                 break;
             }
-            // Never type into whatever happens to be focused: re-focus first.
-            if (!focusTarget(target.address, &error)) {
-                failed = true;
-                break;
-            }
 
             const QString image =
                 QString("%1/capture-%2.png").arg(session).arg(pages + 1, 4, 10, QChar('0'));
-            if (!captureStable(image, &error)) {
-                failed = true;
-                break;
-            }
-
-            if (!previous.isEmpty()) {
-                double difference = 1.0;
-                if (!imageDifference(previous, image, &difference, &error)) {
-                    failed = true;
+            if (pages == 0) {
+                // The first page may still be rendering; wait for it to settle.
+                if (!captureStable(image, &error)) {
+                    if (stopRequested())
+                        stopNote = tr("Stopped.");
+                    else
+                        failed = true;
                     break;
                 }
-                if (difference < 0.002) {
+            } else {
+                // A page turn is only finished once the page is visibly a
+                // different page and has stopped changing. This copes with slow
+                // readers and prevents saving the previous page again.
+                const TurnResult turn = turnPage(previous, image, &error);
+                if (turn == TurnResult::Stopped) {
+                    stopNote = tr("Stopped.");
+                    break;
+                }
+                if (turn == TurnResult::LastPage) {
                     stopNote = tr("The last page was reached.");
+                    break;
+                }
+                if (turn == TurnResult::Failed) {
+                    failed = true;
                     break;
                 }
             }
@@ -154,10 +213,18 @@ public:
                 QString("%1/page-%2").arg(session).arg(pages + 1, 4, 10, QChar('0'));
             QString text;
             if (!ocr(image, base, &text, &error)) {
+                if (stopRequested()) {
+                    stopNote = tr("Stopped.");
+                    break;
+                }
                 failed = true;
                 break;
             }
             if (bookcap::looksLikeEndOfBook(text)) {
+                // The end card is not a book page; keep its capture for
+                // inspection but do not leave it in the page list.
+                QFile::remove(base + ".pdf");
+                QFile::remove(base + ".txt");
                 stopNote = tr("The end of the book was reached.");
                 break;
             }
@@ -169,18 +236,15 @@ public:
             // reader would otherwise land in the next page.
             emit progress(pages);
 
+            // Raw captures stay untouched by OCR so the next page is compared
+            // against the same kind of image it is (including dark themes).
             previous = image;
-
-            if (pages >= m_config.maxPages)
-                continue;
-            if (!sendRight(&error)) {
-                failed = true;
-                break;
-            }
-            // Give the reader a moment to start rendering the next page; the
-            // stability check then waits for the animation to stop.
-            QThread::msleep(900);
         }
+
+        // Leave the pointer where the user had it if clicks were driving the
+        // page turns.
+        if (haveOriginalCursor)
+            bookcap::moveCursorTo(originalCursor);
 
         // A plain-text copy makes it easy to spot a page the OCR got wrong.
         QFile textFile(session + "/book.txt");
@@ -287,7 +351,7 @@ private:
         const double wanted = double(area.width()) * area.height();
         const double covered = double(overlap.width()) * overlap.height();
         if (!overlap.isValid() || wanted <= 0 || covered / wanted < 0.9) {
-            *error = tr("The selected page area is not inside the reader window. "
+            *error = tr("The selected page area is not inside one window. "
                         "Select the area again over the book page.");
             return false;
         }
@@ -357,7 +421,7 @@ private:
 
         QElapsedTimer timer;
         timer.start();
-        while (difference >= 0.002 && timer.elapsed() < 9000) {
+        while (difference >= kSameFrame && timer.elapsed() < 9000) {
             if (m_stop.load())
                 break;
             QThread::msleep(400);
@@ -370,7 +434,7 @@ private:
                 return false;
         }
 
-        if (difference >= 0.02) {
+        if (difference >= kPageChanged * 4) {
             *error = tr("The page kept changing. Is the reader still loading?");
             return false;
         }
@@ -395,6 +459,124 @@ private:
         return true;
     }
 
+    enum class TurnResult { Turned, LastPage, Stopped, Failed };
+
+    // Presses the configured page-turn key (or clicks the chosen Next button)
+    // and waits for the page to actually change and settle. Returns LastPage
+    // when the reader does not move.
+    TurnResult turnPage(const QString &previous, const QString &outPath, QString *error) {
+        const QString a = m_config.stateDir + "/.turn-a.png";
+        const QString b = m_config.stateDir + "/.turn-b.png";
+
+        if (!focusForTurn(error))
+            return TurnResult::Failed;
+        if (!sendTurn(error))
+            return TurnResult::Failed;
+
+        QElapsedTimer wait;
+        wait.start();
+        QElapsedTimer settle;
+        bool changed = false;
+        int stableFrames = 0;
+        bool retriedAfterFocusLoss = false;
+        const bool clicking = m_config.turnMode == QLatin1String("click");
+
+        while (true) {
+            if (stopRequested())
+                return TurnResult::Stopped;
+            QThread::msleep(300);
+            if (!capture(b, error))
+                return TurnResult::Failed;
+
+            if (!changed) {
+                double difference = 1.0;
+                if (!imageDifference(previous, b, &difference, error))
+                    return TurnResult::Failed;
+                if (difference >= kPageChanged) {
+                    changed = true;
+                    stableFrames = 0;
+                    settle.start();
+                    QFile::remove(a);
+                    if (!QFile::copy(b, a)) {
+                        *error = tr("Could not save the page image.");
+                        return TurnResult::Failed;
+                    }
+                    continue;
+                }
+                if (wait.elapsed() < kTurnTimeoutMs)
+                    continue;
+
+                // Nothing happened. If focus moved elsewhere (a click, a
+                // notification, another window opening), the key went to the
+                // wrong window: refocus the reader and try exactly once more.
+                // Clicks cannot go astray the same way.
+                if (!retriedAfterFocusLoss && !clicking && activeAddress() != m_target.address) {
+                    retriedAfterFocusLoss = true;
+                    if (!focusForTurn(error))
+                        return TurnResult::Failed;
+                    if (!sendTurn(error))
+                        return TurnResult::Failed;
+                    wait.restart();
+                    continue;
+                }
+                return TurnResult::LastPage;
+            }
+
+            double difference = 1.0;
+            if (!imageDifference(a, b, &difference, error))
+                return TurnResult::Failed;
+            if (difference < kSameFrame) {
+                // Require several matching frames in a row so a static loading
+                // placeholder is not mistaken for the finished page.
+                if (++stableFrames < 3) {
+                    QFile::remove(a);
+                    if (!QFile::copy(b, a)) {
+                        *error = tr("Could not save the page image.");
+                        return TurnResult::Failed;
+                    }
+                    continue;
+                }
+                // The page has settled. Make sure the turn did not land back
+                // on the page we started from.
+                double fromPrevious = 1.0;
+                if (!imageDifference(previous, b, &fromPrevious, error))
+                    return TurnResult::Failed;
+                if (fromPrevious >= kPageChanged) {
+                    QFile::remove(outPath);
+                    if (!QFile::copy(b, outPath)) {
+                        *error = tr("Could not save the page image.");
+                        return TurnResult::Failed;
+                    }
+                    return TurnResult::Turned;
+                }
+                changed = false;
+                stableFrames = 0;
+                wait.restart();
+                continue;
+            }
+            stableFrames = 0;
+            if (settle.elapsed() >= kSettleTimeoutMs) {
+                *error = tr("The page kept changing. Is the reader still loading?");
+                return TurnResult::Failed;
+            }
+            QFile::remove(a);
+            if (!QFile::copy(b, a)) {
+                *error = tr("Could not save the page image.");
+                return TurnResult::Failed;
+            }
+        }
+    }
+
+    bool focusForTurn(QString *error) {
+        if (!focusTarget(m_target.address, error))
+            return false;
+        // Give Hyprland a moment to hand keyboard focus over before typing.
+        QThread::msleep(150);
+        if (activeAddress() != m_target.address && !focusTarget(m_target.address, error))
+            return false;
+        return true;
+    }
+
     bool ocr(const QString &image, const QString &base, QString *text, QString *error) {
         const QImage page(image);
         if (m_dpi == 0) {
@@ -403,20 +585,24 @@ private:
             m_dpi = page.isNull() ? 300 : qBound(150, qRound(page.width() / 6.0), 450);
         }
 
+        // Dark themes are lightened on a separate copy; the saved capture must
+        // stay raw so the next page turn is compared against the same kind of
+        // image (and dark pages still detect duplicates correctly).
+        QString source = image;
+        const QString lightened = image + ".light.png";
         if (bookcap::looksLikeDarkPage(page)) {
-            const QString lightened = image + ".light.png";
             const RunResult result = execute("magick", {image, "-negate", lightened}, 20000);
-            if (result.exitCode == 0) {
-                QFile::remove(image);
-                QFile::rename(lightened, image);
-            } else {
+            if (result.exitCode == 0 && QFileInfo::exists(lightened))
+                source = lightened;
+            else
                 QFile::remove(lightened);
-            }
         }
 
-        QStringList arguments{image, base, "-l", m_config.language, "--dpi",
+        QStringList arguments{source, base, "-l", m_config.language, "--dpi",
                               QString::number(m_dpi), "pdf", "txt"};
         const RunResult result = execute("tesseract", arguments, 180000);
+        if (source != image)
+            QFile::remove(lightened);
         if (result.exitCode != 0) {
             *error = tr("Text recognition failed: %1")
                          .arg(QString::fromUtf8(result.err).trimmed());
@@ -432,8 +618,12 @@ private:
         return true;
     }
 
-    bool sendRight(QString *error) {
-        const RunResult result = execute("wtype", {"-k", "Right"}, 5000);
+    bool sendTurn(QString *error) {
+        if (m_config.turnMode == QLatin1String("click") && !m_config.clickPoint.isNull())
+            return bookcap::clickAt(m_config.clickPoint, error);
+        const QString key = m_config.turnKey.isEmpty() ? QStringLiteral("Right")
+                                                       : m_config.turnKey;
+        const RunResult result = execute("wtype", {"-k", key}, 5000);
         if (result.exitCode != 0) {
             *error = tr("Could not send the next-page key: %1")
                          .arg(QString::fromUtf8(result.err).trimmed());
@@ -470,10 +660,198 @@ private:
     int m_dpi = 0;
 };
 
-Backend::Backend(QObject *parent) : QObject(parent) {
+// Records the computer's audio (the monitor of the default output, so it
+// captures an audiobook playing in a browser) and transcribes it locally in
+// chunks with voxtype.
+class AudioWorker : public QObject {
+    Q_OBJECT
+
+public:
+    explicit AudioWorker(const AudioConfig &config) : m_config(config) {}
+
+    void requestStop() { m_stop.store(true); }
+
+    void run() {
+        QDir().mkpath(m_config.stateDir);
+        QFile::remove(bookcap::stopFile());
+
+        const QString session =
+            m_config.stateDir + "/" +
+            QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss") + "-audio";
+        QDir().mkpath(session);
+
+        const QString raw = session + "/audio.raw";
+        QString source = m_config.source.trimmed();
+        if (source.isEmpty())
+            source = QStringLiteral("@DEFAULT_MONITOR@");
+
+        QProcess recorder;
+        recorder.setStandardOutputFile(raw);
+        recorder.setStandardErrorFile(session + "/recorder.log");
+        recorder.start("parec", {"--device=" + source, "--format=s16le", "--rate=16000",
+                                 "--channels=1", "--raw"});
+        if (!recorder.waitForStarted(5000)) {
+            emit finished({}, 0, false,
+                          tr("Could not start audio capture: %1").arg(recorder.errorString()),
+                          session);
+            return;
+        }
+
+        emit phaseChanged(QStringLiteral("recording"));
+        while (!stopRequested() && recorder.state() != QProcess::NotRunning)
+            QThread::msleep(100);
+        if (recorder.state() != QProcess::NotRunning) {
+            recorder.terminate();
+            if (!recorder.waitForFinished(1500)) {
+                recorder.kill();
+                recorder.waitForFinished(500);
+            }
+        }
+
+        if (QFileInfo(raw).size() < 32000) {
+            emit finished({}, 0, false, tr("Nothing was recorded."), session);
+            return;
+        }
+
+        // Pressing stop ends the recording; it must not also stop transcription.
+        m_stop.store(false);
+        QFile::remove(bookcap::stopFile());
+        emit phaseChanged(QStringLiteral("transcribing"));
+
+        // Cut the recording into a few minutes per file: whisper-style models
+        // take a while per chunk and this keeps progress moving and memory low.
+        const RunResult split = execute(
+            "ffmpeg",
+            {"-y", "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", "16000", "-ac",
+             "1", "-i", raw, "-f", "segment", "-segment_time", "120", "-c:a", "pcm_s16le",
+             session + "/chunk-%03d.wav"},
+            120000);
+        if (split.exitCode != 0) {
+            emit finished({}, 0, false,
+                          tr("Could not prepare the recording: %1")
+                              .arg(QString::fromUtf8(split.err).trimmed()),
+                          session);
+            return;
+        }
+
+        const QStringList chunks =
+            QDir(session).entryList({"chunk-*.wav"}, QDir::Files, QDir::Name);
+        if (chunks.isEmpty()) {
+            emit finished({}, 0, false, tr("Nothing was recorded."), session);
+            return;
+        }
+
+        QStringList parts;
+        QString error;
+        bool stopped = false;
+        int done = 0;
+
+        for (const QString &chunk : chunks) {
+            if (stopRequested()) {
+                stopped = true;
+                break;
+            }
+            QProcess transcribe;
+            transcribe.start("voxtype", {"transcribe", session + "/" + chunk});
+            if (!transcribe.waitForStarted(5000)) {
+                error = tr("Could not start voxtype: %1").arg(transcribe.errorString());
+                break;
+            }
+            QElapsedTimer timer;
+            timer.start();
+            bool cancelled = false;
+            while (transcribe.state() != QProcess::NotRunning) {
+                if (stopRequested()) {
+                    transcribe.terminate();
+                    if (!transcribe.waitForFinished(2000)) {
+                        transcribe.kill();
+                        transcribe.waitForFinished(1000);
+                    }
+                    cancelled = true;
+                    break;
+                }
+                if (timer.elapsed() > 900000) {
+                    transcribe.kill();
+                    transcribe.waitForFinished(1000);
+                    error = tr("Transcription timed out.");
+                    break;
+                }
+                transcribe.waitForFinished(100);
+            }
+            if (cancelled) {
+                stopped = true;
+                break;
+            }
+            if (!error.isEmpty())
+                break;
+            if (transcribe.exitStatus() != QProcess::NormalExit || transcribe.exitCode() != 0) {
+                error = tr("Transcription failed: %1")
+                            .arg(QString::fromUtf8(transcribe.readAllStandardError()).trimmed());
+                break;
+            }
+            const QString part = bookcap::cleanTranscriptionOutput(
+                QString::fromUtf8(transcribe.readAllStandardOutput()));
+            if (!part.isEmpty())
+                parts << part;
+            ++done;
+            emit progress(done);
+        }
+
+        const QString text = parts.join("\n\n").trimmed();
+        if (!text.isEmpty()) {
+            QFile textFile(session + "/transcript.txt");
+            if (textFile.open(QIODevice::WriteOnly | QIODevice::Text))
+                textFile.write(text.toUtf8());
+        }
+
+        if (!error.isEmpty()) {
+            emit finished({}, done, false, error, session);
+            return;
+        }
+        if (text.isEmpty()) {
+            emit finished({}, done, false, tr("No speech was recognised."), session);
+            return;
+        }
+
+        const QString temporary = m_config.output + ".part";
+        QFile::remove(temporary);
+        if (!writeTranscriptPdf(temporary, text, &error)) {
+            emit finished({}, done, false, error, session);
+            return;
+        }
+        QFile::remove(m_config.output);
+        if (!QFile::rename(temporary, m_config.output)) {
+            QFile::remove(temporary);
+            emit finished({}, done, false, tr("Could not move the transcript PDF into place."),
+                          session);
+            return;
+        }
+
+        QString note = tr("Saved %n paragraph(s).", "", parts.size());
+        if (stopped)
+            note += " " + tr("Stopped.");
+        emit finished(m_config.output, done, true, note, session);
+    }
+
+signals:
+    void phaseChanged(const QString &phase);
+    void progress(int segments);
+    void finished(const QString &path, int segments, bool ok, const QString &note,
+                  const QString &session);
+
+private:
+    bool stopRequested() const {
+        return m_stop.load() || QFileInfo::exists(bookcap::stopFile());
+    }
+
+    AudioConfig m_config;
+    std::atomic_bool m_stop{false};
+};
+
+Backend::Backend(Theme *theme, QObject *parent) : QObject(parent), m_theme(theme) {
     m_tick.setInterval(1000);
     connect(&m_tick, &QTimer::timeout, this, [this] {
-        if (!m_running)
+        if (!running())
             return;
         const int seconds = int(m_clock.elapsed() / 1000);
         if (seconds != m_seconds) {
@@ -483,6 +861,52 @@ Backend::Backend(QObject *parent) : QObject(parent) {
     });
 
     loadConfig();
+
+    m_selector = new Selector(m_theme, this);
+    connect(m_selector, &Selector::areaPicked, this, [this](const QRect &rect) {
+        m_selecting = false;
+        bookcap::Area area;
+        area.x = rect.x();
+        area.y = rect.y();
+        area.w = rect.width();
+        area.h = rect.height();
+        m_area = area;
+        ++m_previewRevision;
+        saveConfig();
+        emit areaChanged();
+        // Let the overlay disappear before grabbing the preview; the main
+        // window is still hidden so neither window lands in the picture.
+        QTimer::singleShot(220, this, [this] {
+            capturePreview();
+            emit restoreRequested();
+            setStatus(tr("Page area selected."),
+                      tr("Open the book at page one, then start the scan."));
+        });
+    });
+    connect(m_selector, &Selector::pointPicked, this, [this](const QPoint &point) {
+        m_selecting = false;
+        m_clickPoint = point;
+        m_clickPointValid = true;
+        m_turnMode = QStringLiteral("click");
+        saveConfig();
+        emit turnModeChanged();
+        emit clickPointChanged();
+        emit restoreRequested();
+        setStatus(tr("Next-page button set."),
+                  tr("BookCap will click it after every page."));
+    });
+    connect(m_selector, &Selector::cancelled, this, [this] {
+        m_selecting = false;
+        emit restoreRequested();
+        setStatus(tr("Selection cancelled."));
+    });
+    connect(m_selector, &Selector::failed, this, [this](const QString &message) {
+        m_selecting = false;
+        emit restoreRequested();
+        setStatus(tr("Selection failed."), message);
+        emit failed(message);
+    });
+
     refreshProblems();
     // The window is not mapped yet, so the preview shows the reader, not us.
     if (m_area.valid())
@@ -491,17 +915,21 @@ Backend::Backend(QObject *parent) : QObject(parent) {
 
 Backend::~Backend() {
     stopWorker();
-    if (m_thread) {
-        m_thread->quit();
-        if (!m_thread->wait(20000)) {
-            m_thread->terminate();
-            m_thread->wait(2000);
+    const QList<QThread *> threads{m_thread, m_audioThread};
+    for (QThread *thread : threads) {
+        if (!thread)
+            continue;
+        thread->quit();
+        if (!thread->wait(25000)) {
+            thread->terminate();
+            thread->wait(2000);
         }
     }
 }
 
 void Backend::loadConfig() {
     m_output = defaultOutput();
+    m_audioOutput = defaultAudioOutput();
 
     QFile file(configPath());
     if (!file.open(QIODevice::ReadOnly))
@@ -524,6 +952,28 @@ void Backend::loadConfig() {
     const QString language = object.value("language").toString();
     if (!language.isEmpty())
         m_language = language;
+
+    const QString turnKey = object.value("turnKey").toString();
+    if (!turnKey.isEmpty())
+        m_turnKey = turnKey;
+
+    const QString turnMode = object.value("turnMode").toString();
+    if (turnMode == QLatin1String("click") || turnMode == QLatin1String("key"))
+        m_turnMode = turnMode;
+
+    const QJsonObject click = object.value("clickPoint").toObject();
+    if (click.contains("x") && click.contains("y")) {
+        m_clickPoint = QPoint(click.value("x").toInt(), click.value("y").toInt());
+        m_clickPointValid = true;
+    }
+
+    const QString audioOutput = object.value("audioOutput").toString();
+    if (!audioOutput.isEmpty())
+        m_audioOutput = audioOutput;
+
+    const QString audioSource = object.value("audioSource").toString();
+    if (!audioSource.isEmpty())
+        m_audioSource = audioSource;
 }
 
 void Backend::saveConfig() {
@@ -538,6 +988,17 @@ void Backend::saveConfig() {
     }
     object["output"] = m_output;
     object["language"] = m_language;
+    object["turnKey"] = m_turnKey;
+    object["turnMode"] = m_turnMode;
+    if (m_clickPointValid) {
+        QJsonObject click;
+        click["x"] = m_clickPoint.x();
+        click["y"] = m_clickPoint.y();
+        object["clickPoint"] = click;
+    }
+    object["audioOutput"] = m_audioOutput;
+    if (!m_audioSource.isEmpty())
+        object["audioSource"] = m_audioSource;
 
     QDir().mkpath(QFileInfo(configPath()).absolutePath());
     QSaveFile file(configPath());
@@ -562,26 +1023,66 @@ void Backend::setLanguage(const QString &language) {
     emit languageChanged();
 }
 
-void Backend::setRunning(bool running) {
-    if (running == m_running)
+void Backend::setTurnKey(const QString &turnKey) {
+    const QString key = turnKey.trimmed().isEmpty() ? QStringLiteral("Right") : turnKey;
+    if (key == m_turnKey)
         return;
-    m_running = running;
-    emit runningChanged();
+    m_turnKey = key;
+    saveConfig();
+    emit turnKeyChanged();
+}
+
+void Backend::setTurnMode(const QString &turnMode) {
+    if (turnMode != QLatin1String("key") && turnMode != QLatin1String("click"))
+        return;
+    if (turnMode == m_turnMode)
+        return;
+    m_turnMode = turnMode;
+    saveConfig();
+    emit turnModeChanged();
+}
+
+QString Backend::clickPointText() const {
+    if (!m_clickPointValid)
+        return {};
+    return tr("%1, %2").arg(m_clickPoint.x()).arg(m_clickPoint.y());
+}
+
+void Backend::setAudioOutput(const QString &audioOutput) {
+    if (audioOutput == m_audioOutput)
+        return;
+    m_audioOutput = audioOutput;
+    saveConfig();
+    emit audioOutputChanged();
+}
+
+void Backend::setAudioSource(const QString &audioSource) {
+    if (audioSource == m_audioSource)
+        return;
+    m_audioSource = audioSource;
+    saveConfig();
+    emit audioSourceChanged();
+}
+
+void Backend::setActivity(const QString &activity) {
+    if (activity == m_activity)
+        return;
+    const bool wasRunning = running();
+    m_activity = activity;
+    emit activityChanged();
+    if (wasRunning != running())
+        emit runningChanged();
 }
 
 void Backend::setStatus(const QString &status, const QString &detail) {
-    bool changed = false;
     if (status != m_status) {
         m_status = status;
         emit statusChanged();
-        changed = true;
     }
     if (detail != m_detail) {
         m_detail = detail;
         emit detailChanged();
-        changed = true;
     }
-    Q_UNUSED(changed);
 }
 
 void Backend::setProblems(const QStringList &problems) {
@@ -591,18 +1092,107 @@ void Backend::setProblems(const QStringList &problems) {
     emit problemsChanged();
 }
 
-void Backend::refreshProblems() {
-    QStringList problems;
-    const QStringList required{"grim", "slurp", "wtype", "tesseract", "pdfunite", "magick"};
-    for (const auto &tool : required)
-        if (QStandardPaths::findExecutable(tool).isEmpty())
-            problems << tr("Missing %1.").arg(tool);
+void Backend::clearResult() {
+    const bool had = hasResult() || !m_sessionDir.isEmpty();
+    m_resultPath.clear();
+    m_sessionDir.clear();
+    m_pages = 0;
+    m_seconds = 0;
+    emit progressChanged();
+    if (had)
+        emit resultChanged();
+}
 
-    if (QStandardPaths::findExecutable("hyprctl").isEmpty())
-        problems << tr("Missing hyprctl; it is needed to focus the reader window.");
-    if (qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE"))
-        problems << tr("This does not look like a Hyprland session, so the reader "
-                       "window cannot be focused.");
+void Backend::refreshAudioSources() {
+    QStringList sources;
+    const RunResult list = execute("pactl", {"list", "short", "sources"}, 5000);
+    if (list.exitCode == 0) {
+        const QStringList lines = QString::fromUtf8(list.out).split('\n', Qt::SkipEmptyParts);
+        for (const QString &line : lines) {
+            const QStringList fields = line.split('\t');
+            if (fields.size() < 2)
+                continue;
+            const QString name = fields.at(1).trimmed();
+            if (name.endsWith(".monitor"))
+                sources << name;
+        }
+    }
+    if (sources != m_audioSources) {
+        m_audioSources = sources;
+        emit audioSourcesChanged();
+    }
+    if (!sources.isEmpty() && !sources.contains(m_audioSource)) {
+        const RunResult sink = execute("pactl", {"get-default-sink"}, 5000);
+        const QString defaultSink = QString::fromUtf8(sink.out).trimmed();
+        QString preferred = defaultSink.isEmpty() ? QString() : defaultSink + ".monitor";
+        if (!sources.contains(preferred))
+            preferred = sources.value(0);
+        if (!preferred.isEmpty() && preferred != m_audioSource) {
+            m_audioSource = preferred;
+            saveConfig();
+            emit audioSourceChanged();
+        }
+    }
+}
+
+// A saved selection belongs to the monitor layout it was drawn on. When a
+// monitor is unplugged or the layout changes (for example moving between a
+// multi-monitor desk and a single-screen setup), forget the stale area instead
+// of trying to capture coordinates that are no longer on any screen.
+void Backend::recheckArea() {
+    if (running() || m_selecting || !m_area.valid())
+        return;
+
+    const RunResult monitors = execute("hyprctl", {"monitors", "-j"}, 5000);
+    if (!monitors.started || monitors.exitCode != 0 || monitors.out.trimmed().isEmpty())
+        return;
+    if (bookcap::areaOnScreen(m_area, monitors.out))
+        return;
+
+    m_area = {};
+    ++m_previewRevision;
+    m_previewUrl.clear();
+    saveConfig();
+    emit previewChanged();
+    emit areaChanged();
+    if (m_mode == QLatin1String("screen"))
+        setStatus(tr("Page area is off the current screens."),
+                  tr("Press A to select the page area again on this display layout."));
+}
+
+void Backend::refreshProblems() {
+    if (m_mode == QLatin1String("screen"))
+        recheckArea();
+
+    QStringList problems;
+    const auto missing = [&problems](const QStringList &tools) {
+        for (const auto &tool : tools)
+            if (QStandardPaths::findExecutable(tool).isEmpty())
+                problems << tr("Missing %1.").arg(tool);
+    };
+
+    if (m_mode == QLatin1String("audio")) {
+        missing({"parec", "ffmpeg", "voxtype"});
+        if (QStandardPaths::findExecutable("voxtype").isEmpty() == false) {
+            const QString models = QDir::homePath() + "/.local/share/voxtype/models";
+            if (QDir(models).entryList({"*.bin"}, QDir::Files).isEmpty())
+                problems << tr("No voxtype speech model is installed in %1.").arg(models);
+        }
+        refreshAudioSources();
+    } else if (m_mode == QLatin1String("screen")) {
+        missing({"grim", "wtype", "tesseract", "pdfunite", "magick"});
+        if (QStandardPaths::findExecutable("hyprctl").isEmpty())
+            problems << tr("Missing hyprctl; it is needed to focus the reader window.");
+        if (qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE"))
+            problems << tr("This does not look like a Hyprland session, so the reader "
+                           "window cannot be focused.");
+    } else {
+        if (QStandardPaths::findExecutable("hyprctl").isEmpty())
+            problems << tr("Missing hyprctl; it is needed to focus the reader window.");
+        if (qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE"))
+            problems << tr("This does not look like a Hyprland session, so the reader "
+                           "window cannot be focused.");
+    }
     setProblems(problems);
 }
 
@@ -661,60 +1251,73 @@ void Backend::placeWindow() {
             5000);
 }
 
-void Backend::selectArea() {
+void Backend::chooseMode(const QString &mode) {
+    if (running() || m_selecting)
+        return;
+    if (mode != QLatin1String("screen") && mode != QLatin1String("audio"))
+        return;
+    const bool changed = mode != m_mode;
+    m_mode = mode;
+    clearResult();
+    emit modeChanged();
+    refreshProblems();
+    if (mode == QLatin1String("screen")) {
+        recheckArea();
+        setStatus(tr("Ready"), tr("Open the book at page one, then start the scan."));
+    } else {
+        setStatus(tr("Ready"), tr("Play the audiobook on this computer, then start recording."));
+    }
+    Q_UNUSED(changed);
+}
+
+void Backend::showChooser() {
+    if (running() || m_selecting || m_mode.isEmpty())
+        return;
+    m_mode.clear();
+    clearResult();
+    emit modeChanged();
+    refreshProblems();
+    setStatus(tr("Ready"));
+}
+
+void Backend::startSelection(bool pointMode) {
     // Key repeat while the selector is open must not stack overlays.
-    if (m_running || m_selecting)
+    if (running() || m_selecting || m_mode != QLatin1String("screen"))
         return;
     m_selecting = true;
+    m_selectionIsPoint = pointMode;
 
-    setStatus(tr("Selecting the page area…"), tr("Drag a box around the page text only."));
+    if (pointMode)
+        setStatus(tr("Selecting the next-page button…"),
+                  tr("Click the reader's Next page button."));
+    else
+        setStatus(tr("Selecting the page area…"),
+                  tr("Drag a box around the page on the screen."));
     emit minimizeRequested();
 
-    QTimer::singleShot(700, this, [this] {
-        auto *process = new QProcess(this);
-        auto done = QSharedPointer<bool>::create(false);
-
-        auto finish = [this, process, done](bool ok, const QString &output) {
-            if (*done)
-                return;
-            *done = true;
+    // Give the compositor time to unmap our window so it is not in the frozen
+    // screenshots the selector shows.
+    QTimer::singleShot(380, this, [this] {
+        if (!m_selector->start(m_selectionIsPoint ? Selector::Mode::Point
+                                                  : Selector::Mode::Area))
             m_selecting = false;
-            process->deleteLater();
-
-            bookcap::Area area;
-            if (ok)
-                area = bookcap::parseArea(output);
-
-            if (!area.valid()) {
-                emit restoreRequested();
-                setStatus(tr("Area selection cancelled."));
-                return;
-            }
-
-            m_area = area;
-            ++m_previewRevision;
-            saveConfig();
-            emit areaChanged();
-            // Capture the preview before the window comes back, otherwise the
-            // window would be in its own screenshot.
-            capturePreview();
-            emit restoreRequested();
-            setStatus(tr("Page area selected."),
-                      tr("Open the book at page one, then start the scan."));
-        };
-
-        connect(process, &QProcess::errorOccurred, this,
-                [finish](QProcess::ProcessError) { finish(false, {}); });
-        connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-                [finish, process](int code, QProcess::ExitStatus status) {
-                    finish(status == QProcess::NormalExit && code == 0,
-                           QString::fromUtf8(process->readAllStandardOutput()));
-                });
-        process->start("slurp", {"-d", "-f", "%x %y %w %h"});
     });
 }
 
+void Backend::selectArea() {
+    startSelection(false);
+}
+
+void Backend::selectNextButton() {
+    startSelection(true);
+}
+
 void Backend::capturePreview() {
+    if (!m_area.valid()) {
+        m_previewUrl.clear();
+        emit previewChanged();
+        return;
+    }
     const QString directory = QDir::homePath() + "/.cache/bookcap";
     QDir().mkpath(directory);
     const QString path = directory + "/preview.png";
@@ -742,8 +1345,27 @@ void Backend::capturePreview() {
     emit previewChanged();
 }
 
+namespace {
+
+// Resolves the output path, creating missing directories and never clobbering
+// an existing file.
+QString prepareOutputPath(const QString &configured, const QString &fallback,
+                          const QString &defaultName) {
+    QString output = bookcap::expandHome(configured.trimmed());
+    if (output.isEmpty())
+        output = fallback;
+    if (output.endsWith('/'))
+        output += defaultName;
+    if (QFileInfo(output).suffix().compare("pdf", Qt::CaseInsensitive) != 0)
+        output += ".pdf";
+    QDir().mkpath(QFileInfo(output).absolutePath());
+    return bookcap::uniqueFilePath(output);
+}
+
+}  // namespace
+
 void Backend::startScan() {
-    if (m_running)
+    if (running() || m_mode != QLatin1String("screen"))
         return;
 
     refreshProblems();
@@ -758,16 +1380,14 @@ void Backend::startScan() {
         emit failed(message);
         return;
     }
+    if (m_turnMode == QLatin1String("click") && !m_clickPointValid) {
+        const QString message = tr("Pick the on-screen Next button, or choose a keyboard key.");
+        setStatus(tr("Cannot scan yet."), message);
+        emit failed(message);
+        return;
+    }
 
-    QString output = bookcap::expandHome(m_output.trimmed());
-    if (output.isEmpty())
-        output = defaultOutput();
-    if (output.endsWith('/'))
-        output += "book.pdf";
-    if (QFileInfo(output).suffix().compare("pdf", Qt::CaseInsensitive) != 0)
-        output += ".pdf";
-    QDir().mkpath(QFileInfo(output).absolutePath());
-    output = bookcap::uniqueFilePath(output);
+    const QString output = prepareOutputPath(m_output, defaultOutput(), "book.pdf");
     if (output != m_output) {
         m_output = output;
         emit outputChanged();
@@ -783,22 +1403,25 @@ void Backend::startScan() {
 
     m_clock.start();
     m_tick.start();
-    setRunning(true);
-    setStatus(tr("Scanning…"), tr("The window minimizes so it does not cover the page."));
+    setActivity(QStringLiteral("scanning"));
+    setStatus(tr("Scanning…"), tr("The window hides so it does not cover the page."));
     emit minimizeRequested();
 
-    // Let the compositor finish minimizing before the first screenshot.
+    // Let the compositor finish hiding the window before the first screenshot.
     QTimer::singleShot(800, this, &Backend::launchWorker);
 }
 
 void Backend::launchWorker() {
-    if (!m_running)
+    if (m_activity != QLatin1String("scanning"))
         return;
 
     ScanConfig config;
     config.area = m_area;
     config.output = m_output;
     config.language = m_language.trimmed().isEmpty() ? "eng" : m_language.trimmed();
+    config.turnMode = m_turnMode == QLatin1String("click") ? "click" : "key";
+    config.turnKey = m_turnKey.trimmed().isEmpty() ? "Right" : m_turnKey.trimmed();
+    config.clickPoint = m_clickPoint;
     config.stateDir = bookcap::stateDirectory();
 
     m_worker = new ScanWorker(config);
@@ -826,7 +1449,7 @@ void Backend::onWorkerProgress(int pages) {
 void Backend::onWorkerFinished(const QString &path, int pages, bool ok, const QString &note,
                                const QString &session) {
     m_tick.stop();
-    setRunning(false);
+    setActivity(QStringLiteral("idle"));
 
     m_pages = pages;
     m_sessionDir = session;
@@ -846,9 +1469,112 @@ void Backend::onWorkerFinished(const QString &path, int pages, bool ok, const QS
         emit finished(QString());
 }
 
-void Backend::cancelScan() {
-    if (!m_running || !m_worker)
+void Backend::startRecording() {
+    if (running() || m_mode != QLatin1String("audio"))
         return;
+
+    refreshProblems();
+    if (!m_problems.isEmpty()) {
+        setStatus(tr("Cannot record yet."), m_problems.first());
+        emit failed(m_problems.first());
+        return;
+    }
+
+    const QString output = prepareOutputPath(m_audioOutput, defaultAudioOutput(),
+                                             "Audiobook transcript.pdf");
+    if (output != m_audioOutput) {
+        m_audioOutput = output;
+        emit audioOutputChanged();
+    }
+    saveConfig();
+
+    m_pages = 0;
+    m_seconds = 0;
+    m_resultPath.clear();
+    m_sessionDir.clear();
+    emit progressChanged();
+    emit resultChanged();
+
+    m_clock.start();
+    m_tick.start();
+    setActivity(QStringLiteral("recording"));
+    setStatus(tr("Recording…"),
+              tr("Play the audiobook on this computer. Press Space when it ends."));
+    launchAudioWorker();
+}
+
+void Backend::launchAudioWorker() {
+    AudioConfig config;
+    config.output = m_audioOutput;
+    config.source = m_audioSource;
+    config.stateDir = bookcap::stateDirectory();
+
+    m_audioWorker = new AudioWorker(config);
+    m_audioThread = new QThread(this);
+    m_audioWorker->moveToThread(m_audioThread);
+
+    connect(m_audioThread, &QThread::started, m_audioWorker, &AudioWorker::run);
+    connect(m_audioWorker, &AudioWorker::phaseChanged, this, &Backend::onAudioPhase);
+    connect(m_audioWorker, &AudioWorker::progress, this, &Backend::onAudioProgress);
+    connect(m_audioWorker, &AudioWorker::finished, this, &Backend::onAudioFinished);
+    connect(m_audioWorker, &AudioWorker::finished, m_audioThread, &QThread::quit);
+    connect(m_audioThread, &QThread::finished, m_audioWorker, &QObject::deleteLater);
+    connect(m_audioThread, &QThread::finished, this, [this] {
+        m_audioThread = nullptr;
+        m_audioWorker = nullptr;
+    });
+
+    m_audioThread->start();
+}
+
+void Backend::onAudioPhase(const QString &phase) {
+    if (phase == QLatin1String("recording")) {
+        setActivity(QStringLiteral("recording"));
+        setStatus(tr("Recording…"),
+                  tr("Play the audiobook on this computer. Press Space when it ends."));
+    } else if (phase == QLatin1String("transcribing")) {
+        setActivity(QStringLiteral("transcribing"));
+        setStatus(tr("Transcribing…"),
+                  tr("Turning the recording into text on this computer."));
+    }
+}
+
+void Backend::onAudioProgress(int segments) {
+    m_pages = segments;
+    emit progressChanged();
+}
+
+void Backend::onAudioFinished(const QString &path, int segments, bool ok, const QString &note,
+                              const QString &session) {
+    m_tick.stop();
+    setActivity(QStringLiteral("idle"));
+
+    m_pages = segments;
+    m_sessionDir = session;
+    if (!path.isEmpty())
+        m_resultPath = path;
+    emit progressChanged();
+    emit resultChanged();
+
+    setStatus(ok && !path.isEmpty() ? tr("Transcript ready.") : tr("Transcription stopped."),
+              note);
+
+    if (!path.isEmpty())
+        emit finished(path);
+    else if (!ok)
+        emit failed(note);
+    else
+        emit finished(QString());
+}
+
+void Backend::stopWork() {
+    if (!running())
+        return;
+    if (m_activity == QLatin1String("recording") || m_activity == QLatin1String("transcribing")) {
+        setStatus(tr("Stopping…"), tr("Finishing the current step."));
+        stopWorker();
+        return;
+    }
     setStatus(tr("Stopping…"), tr("Finishing the page that is being captured."));
     stopWorker();
 }
@@ -856,6 +1582,8 @@ void Backend::cancelScan() {
 void Backend::stopWorker() {
     if (m_worker)
         m_worker->requestStop();
+    if (m_audioWorker)
+        m_audioWorker->requestStop();
     QDir().mkpath(bookcap::stateDirectory());
     QFile file(bookcap::stopFile());
     if (file.open(QIODevice::WriteOnly))

@@ -22,6 +22,12 @@ struct Area {
     QString display() const { return QString("%1 × %2 at %3, %4").arg(w).arg(h).arg(x).arg(y); }
 };
 
+// True when the area lies (almost entirely) inside one of the monitors the
+// compositor currently reports. A selection remembered from another monitor
+// layout must not be reused once screens are unplugged or rearranged.
+bool areaOnScreen(const Area &area, const QByteArray &monitorsJson,
+                  double minCoverage = 0.9);
+
 // Reads slurp's "x y w h" (also "x,y wxh"). An empty or unusable selection is
 // an invalid Area rather than an error, because cancelling slurp is normal.
 Area parseArea(const QString &text);
@@ -56,6 +62,10 @@ bool looksLikeDarkPage(const QImage &page);
 // recognised from OCR text. Only short pages are considered, since those
 // phrases can legitimately appear inside a real book.
 bool looksLikeEndOfBook(const QString &text);
+
+// voxtype prints progress lines to stdout before the recognised text. Strip
+// those so only the transcript lands in the saved file.
+QString cleanTranscriptionOutput(const QString &output);
 
 // Returns path, or path with -2, -3, ... before the extension when it is taken.
 // Nothing is ever overwritten.

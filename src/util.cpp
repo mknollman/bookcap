@@ -8,6 +8,8 @@
 #include <QRegularExpression>
 #include <QStringList>
 
+#include <utility>
+
 namespace bookcap {
 
 Area parseArea(const QString &text) {
@@ -23,6 +25,43 @@ Area parseArea(const QString &text) {
     area.w = match.captured(3).toInt();
     area.h = match.captured(4).toInt();
     return area.valid() ? area : Area{};
+}
+
+bool areaOnScreen(const Area &area, const QByteArray &monitorsJson, double minCoverage) {
+    if (!area.valid())
+        return false;
+    const QJsonArray monitors = QJsonDocument::fromJson(monitorsJson).array();
+    if (monitors.isEmpty())
+        return false;
+
+    const QRect wanted = area.rect();
+    const double wantedArea = double(wanted.width()) * wanted.height();
+    for (const auto &value : monitors) {
+        const QJsonObject monitor = value.toObject();
+        double width = monitor.value("width").toDouble();
+        double height = monitor.value("height").toDouble();
+        double scale = monitor.value("scale").toDouble(1.0);
+        const int transform = monitor.value("transform").toInt(0);
+        if (scale <= 0)
+            scale = 1.0;
+        // hyprctl reports the mode size; rotate and scale to layout pixels.
+        if (transform % 2 == 1)
+            std::swap(width, height);
+        const int logicalWidth = qRound(width / scale);
+        const int logicalHeight = qRound(height / scale);
+        if (logicalWidth <= 0 || logicalHeight <= 0)
+            continue;
+
+        const QRect screen(monitor.value("x").toInt(), monitor.value("y").toInt(),
+                           logicalWidth, logicalHeight);
+        const QRect overlap = screen.intersected(wanted);
+        if (overlap.isEmpty())
+            continue;
+        const double covered = double(overlap.width()) * overlap.height();
+        if (covered / wantedArea >= minCoverage)
+            return true;
+    }
+    return false;
 }
 
 WindowTarget findTargetWindow(const QByteArray &clientsJson, const Area &area,
@@ -119,16 +158,45 @@ bool looksLikeEndOfBook(const QString &text) {
         "you've reached the end",
         "you have reached the end",
         "reached the end of this book",
+        "reached the end of the book",
+        "reached the end of your sample",
+        "reached the end of this sample",
+        "reached the end of the sample",
+        "reached the end of the preview",
+        "reached the end of your preview",
+        "end of this book",
+        "end of the book",
         "end of your sample",
         "end of this sample",
+        "end of the sample",
+        "end of sample",
+        "end of the preview",
+        "end of this preview",
+        "end of preview",
         "before you go",
         "back to top",
-        "the end of this book",
     };
     for (const auto &needle : needles)
         if (normalized.contains(needle))
             return true;
     return false;
+}
+
+QString cleanTranscriptionOutput(const QString &output) {
+    QStringList kept;
+    const QStringList lines = output.split('\n');
+    for (const QString &line : lines) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.isEmpty())
+            continue;
+        if (trimmed.startsWith("Loading audio file:") || trimmed.startsWith("Audio format:") ||
+            trimmed.startsWith("VAD:") || trimmed.startsWith("VAD backend:") ||
+            trimmed.contains("% of audio") ||
+            (trimmed.startsWith("Processing ") && trimmed.contains(" samples")))
+            continue;
+        kept << trimmed;
+    }
+    return kept.join(' ');
 }
 
 QString uniqueFilePath(const QString &path) {

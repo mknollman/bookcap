@@ -19,6 +19,7 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "pointer.h"
 #include "theme.h"
 #include "translator.h"
 #include "util.h"
@@ -102,12 +103,16 @@ int assemble(const QStringList &arguments) {
 
 int check(const QStringList &arguments) {
     const bool json = arguments.contains("--json");
-    const QStringList required{"grim", "slurp", "wtype", "tesseract", "pdfunite", "magick",
-                               "hyprctl"};
+    const QStringList screenTools{"grim", "wtype", "tesseract", "pdfunite", "magick", "hyprctl"};
     QStringList missing;
-    for (const auto &tool : required)
+    for (const auto &tool : screenTools)
         if (QStandardPaths::findExecutable(tool).isEmpty())
             missing << tool;
+
+    QStringList audioMissing;
+    for (const auto &tool : QStringList{"parec", "ffmpeg", "voxtype"})
+        if (QStandardPaths::findExecutable(tool).isEmpty())
+            audioMissing << tool;
 
     const bool hyprland = !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
     const bool ok = missing.isEmpty() && hyprland;
@@ -117,12 +122,17 @@ int check(const QStringList &arguments) {
         object["ok"] = ok;
         object["hyprland"] = hyprland;
         object["missing"] = QJsonArray::fromStringList(missing);
+        object["audioMissing"] = QJsonArray::fromStringList(audioMissing);
         QTextStream(stdout) << QJsonDocument(object).toJson(QJsonDocument::Compact) << '\n';
     } else {
         if (missing.isEmpty())
-            QTextStream(stdout) << "All tools are installed.\n";
+            QTextStream(stdout) << "All screen-capture tools are installed.\n";
         else
             QTextStream(stdout) << "Missing: " << missing.join(", ") << '\n';
+        if (audioMissing.isEmpty())
+            QTextStream(stdout) << "All audiobook (audio) tools are installed.\n";
+        else
+            QTextStream(stdout) << "Missing for audiobooks: " << audioMissing.join(", ") << '\n';
         if (!hyprland)
             QTextStream(stdout) << "Not running under Hyprland.\n";
     }
@@ -141,6 +151,34 @@ int stopScan() {
     return 0;
 }
 
+int clickAtCli(const QStringList &arguments) {
+    if (arguments.size() < 2) {
+        QTextStream(stderr) << "usage: bookcap click <x> <y>\n";
+        return 1;
+    }
+    QString error;
+    if (!bookcap::clickAt(QPoint(arguments.at(0).toInt(), arguments.at(1).toInt()), &error)) {
+        QTextStream(stderr) << error << '\n';
+        return 1;
+    }
+    return 0;
+}
+
+int dragCli(const QStringList &arguments) {
+    if (arguments.size() < 4) {
+        QTextStream(stderr) << "usage: bookcap drag <x1> <y1> <x2> <y2>\n";
+        return 1;
+    }
+    QString error;
+    const QPoint from(arguments.at(0).toInt(), arguments.at(1).toInt());
+    const QPoint to(arguments.at(2).toInt(), arguments.at(3).toInt());
+    if (!bookcap::drag(from, to, &error)) {
+        QTextStream(stderr) << error << '\n';
+        return 1;
+    }
+    return 0;
+}
+
 int runConsole(const QStringList &arguments) {
     const QString command = arguments.value(0);
     const QStringList rest = arguments.mid(1);
@@ -150,24 +188,31 @@ int runConsole(const QStringList &arguments) {
         return check(rest);
     if (command == "stop")
         return stopScan();
+    if (command == "click")
+        return clickAtCli(rest);
+    if (command == "drag")
+        return dragCli(rest);
     if (command == "version" || command == "--version") {
-        QTextStream(stdout) << "bookcap 0.1.0\n";
+        QTextStream(stdout) << "bookcap 1.0.0\n";
         return 0;
     }
     QTextStream(stdout)
-        << "bookcap — turn book pages into a searchable PDF\n\n"
+        << "bookcap — turn books on screen or audiobooks into a searchable PDF\n\n"
            "  bookcap                 open the window\n"
            "  bookcap check [--json]  verify the tools the scanner needs\n"
-           "  bookcap stop            stop a running scan\n"
+           "  bookcap stop            stop a running capture\n"
            "  bookcap assemble <session-dir> <output.pdf> [--json]\n"
-           "                          rebuild a PDF from captured pages\n";
+           "                          rebuild a PDF from captured pages\n"
+           "  bookcap click <x> <y>   left-click at a screen position\n"
+           "  bookcap drag <x1> <y1> <x2> <y2>\n"
+           "                          drag the pointer between two positions\n";
     return command == "help" || command == "--help" ? 0 : 1;
 }
 
 bool isConsoleCommand(const QString &argument) {
     return argument == "assemble" || argument == "check" || argument == "stop" ||
-           argument == "help" || argument == "--help" || argument == "version" ||
-           argument == "--version";
+           argument == "click" || argument == "drag" || argument == "help" ||
+           argument == "--help" || argument == "version" || argument == "--version";
 }
 
 }  // namespace
@@ -180,13 +225,13 @@ int main(int argc, char *argv[]) {
     if (!arguments.isEmpty() && isConsoleCommand(arguments.first())) {
         QCoreApplication app(argc, argv);
         app.setApplicationName("bookcap");
-        app.setApplicationVersion("0.1.0");
+        app.setApplicationVersion("1.0.0");
         return runConsole(arguments);
     }
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("bookcap");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("1.0.0");
     app.setApplicationDisplayName("bookcap");
     app.setDesktopFileName("bookcap");
     app.setWindowIcon(QIcon::fromTheme("bookcap"));
@@ -216,7 +261,7 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
-    Backend backend;
+    Backend backend(&theme);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);

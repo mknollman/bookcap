@@ -1,10 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=bookcap
-Comment=Turn the pages of a web book reader into one searchable PDF
+GenericName=Book and Audiobook Capturer
+Comment=Turn books on screen and audiobooks into searchable PDFs
 Exec=bookcap
 Icon=bookcap
 Terminal=false
 Categories=Utility;Office;
-Keywords=kindle;ocr;pdf;scan;book;searchable;
+Keywords=book;ebook;audiobook;kindle;ocr;pdf;scan;searchable;transcribe;
 StartupWMClass=bookcap

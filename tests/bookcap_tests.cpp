@@ -13,10 +13,14 @@ private slots:
     void ignoresOurOwnWindowAndHiddenOnes();
     void reportsNoWindowWhenNothingOverlaps();
     void parsesRmse();
+    void checksAreaAgainstMonitorLayout();
     void recognisesTheEndCard();
+    void recognisesOnlineReaderEndCards();
     void keepsRealProseContainingEndWords();
     void spotsADarkReaderPage();
     void leavesColourPagesAlone();
+    void stripsVoxtypeProgressFromTranscripts();
+    void keepsPlainTranscripts();
     void neverOverwritesAnExistingFile();
 };
 
@@ -95,10 +99,43 @@ void BookcapTests::parsesRmse() {
     QCOMPARE(bookcap::parseRmse("compare: unable to open image"), 1.0);
 }
 
+void BookcapTests::checksAreaAgainstMonitorLayout() {
+    // One 1920x1080 monitor at scale 1, as on a single-screen setup.
+    const QByteArray single = R"([
+        {"name":"eDP-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":0}
+    ])";
+    QVERIFY(bookcap::areaOnScreen(bookcap::parseArea("100 100 800 900"), single));
+    // A selection remembered from a multi-monitor desk (e.g. x=3702) is off
+    // screen once only the laptop panel is connected.
+    QVERIFY(!bookcap::areaOnScreen(bookcap::parseArea("3702 960 880 1620"), single));
+    // Mostly off screen is not usable either.
+    QVERIFY(!bookcap::areaOnScreen(bookcap::parseArea("1500 900 800 500"), single));
+    QVERIFY(!bookcap::areaOnScreen(bookcap::parseArea("eDP-1"), single));
+
+    // Scaled and rotated monitors: logical size is mode / scale, and an odd
+    // transform swaps width and height.
+    const QByteArray scaled = R"([
+        {"name":"eDP-1","x":0,"y":0,"width":1920,"height":1200,"scale":1.5,"transform":0},
+        {"name":"DP-8","x":1280,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":3}
+    ])";
+    QVERIFY(bookcap::areaOnScreen(bookcap::parseArea("0 0 1280 800"), scaled));
+    QVERIFY(bookcap::areaOnScreen(bookcap::parseArea("1280 0 1080 1920"), scaled));
+    QVERIFY(!bookcap::areaOnScreen(bookcap::parseArea("1280 0 1920 1080"), scaled));
+    QVERIFY(!bookcap::areaOnScreen(bookcap::parseArea("0 0 800 800"), QByteArray("[]")));
+}
+
 void BookcapTests::recognisesTheEndCard() {
     QVERIFY(bookcap::looksLikeEndOfBook("You've reached the end of this book.\nBack to top"));
     QVERIFY(bookcap::looksLikeEndOfBook("You\u2019ve reached the end of your sample"));
     QVERIFY(bookcap::looksLikeEndOfBook("Before you go"));
+}
+
+void BookcapTests::recognisesOnlineReaderEndCards() {
+    QVERIFY(bookcap::looksLikeEndOfBook("This is the end of the preview."));
+    QVERIFY(bookcap::looksLikeEndOfBook("You've reached the end of the sample"));
+    QVERIFY(bookcap::looksLikeEndOfBook("You have reached the end of the preview.\nBuy the book to keep reading."));
+    QVERIFY(bookcap::looksLikeEndOfBook("End of preview"));
+    QVERIFY(bookcap::looksLikeEndOfBook("End of sample"));
 }
 
 void BookcapTests::keepsRealProseContainingEndWords() {
@@ -131,6 +168,24 @@ void BookcapTests::leavesColourPagesAlone() {
             cover.setPixel(x, y, QColor(220, 120, 40).rgb());
     }
     QVERIFY(!bookcap::looksLikeDarkPage(cover));
+}
+
+void BookcapTests::stripsVoxtypeProgressFromTranscripts() {
+    const QString output = QStringLiteral(
+        "Loading audio file: \"/tmp/chunk-000.wav\"\n"
+        "Audio format: 16000 Hz, 1 channel(s), Int\n"
+        "Processing 224000 samples (14.00s)...\n\n"
+        "VAD backend: Energy VAD: 10.94s speech (78.1% of audio)\n"
+        "VAD: 10.88s speech (77.7% of audio)\n\n"
+        "And so my fellow Americans, ask not what your country can do for you.\n");
+    QCOMPARE(bookcap::cleanTranscriptionOutput(output),
+             QStringLiteral("And so my fellow Americans, ask not what your country can do for you."));
+}
+
+void BookcapTests::keepsPlainTranscripts() {
+    QCOMPARE(bookcap::cleanTranscriptionOutput(QStringLiteral("  Hello there.\n\nSecond line.\n")),
+             QStringLiteral("Hello there. Second line."));
+    QVERIFY(bookcap::cleanTranscriptionOutput(QStringLiteral("\n\n")).isEmpty());
 }
 
 void BookcapTests::neverOverwritesAnExistingFile() {
